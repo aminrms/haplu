@@ -1,0 +1,4 @@
+<template>
+  <HeroSection />
+  <PluginShowcase />
+</template>

@@ -1,0 +1,7 @@
+.node
+.nuxt
+.output
+dist/.nuxt
+dist/output
+.vscode
+.idea

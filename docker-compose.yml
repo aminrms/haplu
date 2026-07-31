@@ -1,0 +1,186 @@
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: hapale
+      POSTGRES_USER: botcommerce
+      POSTGRES_PASSWORD: ${DB_PASSWORD:-botcommerce}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U botcommerce -d hapale"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  wp-db:
+    image: mysql:8.0
+    environment:
+      MYSQL_ROOT_PASSWORD: ${WP_DB_ROOT_PASSWORD:-rootpass}
+      MYSQL_DATABASE: wordpress
+      MYSQL_USER: wordpress
+      MYSQL_PASSWORD: ${WP_DB_PASSWORD:-wordpress}
+    volumes:
+      - wp_mysql_data:/var/lib/mysql
+    ports:
+      - "3307:3306"
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-u", "root", "-p${WP_DB_ROOT_PASSWORD:-rootpass}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  backend:
+    build:
+      context: ./hapale-saas/backend-django
+      dockerfile: Dockerfile
+    env_file:
+      - .env
+    environment:
+      - DATABASE_URL=postgres://botcommerce:botcommerce@db:5432/hapale
+      - REDIS_URL=redis://redis:6379/0
+      - DJANGO_SETTINGS_MODULE=config.settings
+      - DB_HOST=db
+      - DB_PORT=5432
+      - CELERY_BROKER_URL=redis://redis:6379/0
+      - CELERY_RESULT_BACKEND=redis://redis:6379/0
+      - TELEGRAM_PROXY=socks5h://host.docker.internal:10808
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    ports:
+      - "8000:8000"
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    command: >
+      sh -c "python manage.py makemigrations &&
+             python manage.py migrate &&
+             python manage.py runserver 0.0.0.0:8000"
+
+  celery-worker:
+    build:
+      context: ./hapale-saas/backend-django
+      dockerfile: Dockerfile
+    env_file:
+      - .env
+    environment:
+      - DATABASE_URL=postgres://botcommerce:botcommerce@127.0.0.1:5432/hapale
+      - REDIS_URL=redis://127.0.0.1:6379/0
+      - DJANGO_SETTINGS_MODULE=config.settings
+      - DB_HOST=127.0.0.1
+      - DB_PORT=5432
+      - CELERY_BROKER_URL=redis://127.0.0.1:6379/0
+      - CELERY_RESULT_BACKEND=redis://127.0.0.1:6379/0
+      - TELEGRAM_PROXY=socks5h://127.0.0.1:10808
+    network_mode: host
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      backend:
+        condition: service_started
+    command: celery -A config worker --loglevel=info
+
+  bale-poller:
+    build:
+      context: ./hapale-saas/backend-django
+      dockerfile: Dockerfile
+    environment:
+      - DATABASE_URL=postgres://botcommerce:botcommerce@db:5432/hapale
+      - REDIS_URL=redis://redis:6379/0
+      - DJANGO_SETTINGS_MODULE=config.settings
+      - DB_HOST=db
+      - DB_PORT=5432
+      - CELERY_BROKER_URL=redis://redis:6379/0
+      - CELERY_RESULT_BACKEND=redis://redis:6379/0
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    command: python manage.py poll_bale --interval 2
+
+  telegram-poller:
+    build:
+      context: ./hapale-saas/backend-django
+      dockerfile: Dockerfile
+    environment:
+      - DATABASE_URL=postgres://botcommerce:botcommerce@127.0.0.1:5432/hapale
+      - REDIS_URL=redis://127.0.0.1:6379/0
+      - DJANGO_SETTINGS_MODULE=config.settings
+      - DB_HOST=127.0.0.1
+      - DB_PORT=5432
+      - CELERY_BROKER_URL=redis://127.0.0.1:6379/0
+      - CELERY_RESULT_BACKEND=redis://127.0.0.1:6379/0
+      - TELEGRAM_PROXY=socks5h://127.0.0.1:10808
+    network_mode: host
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    command: python manage.py poll_telegram --interval 2
+
+  wordpress:
+    image: wordpress:6.6-php8.2-apache
+    environment:
+      WORDPRESS_DB_HOST: wp-db
+      WORDPRESS_DB_NAME: wordpress
+      WORDPRESS_DB_USER: wordpress
+      WORDPRESS_DB_PASSWORD: ${WP_DB_PASSWORD:-wordpress}
+    ports:
+      - "8080:80"
+    volumes:
+      - wordpress_data:/var/www/html
+      - ./wp-plugin-client:/var/www/html/wp-content/plugins/hapale-bot-commerce
+      - ./hapale-saas/wordpress/wp-setup.sh:/usr/local/bin/wp-setup.sh
+    depends_on:
+      wp-db:
+        condition: service_healthy
+    entrypoint: ["bash", "/usr/local/bin/wp-setup.sh"]
+
+  nginx:
+    image: nginx:alpine
+    ports:
+      - "80:80"
+    volumes:
+      - ./hapale-saas/nginx:/etc/nginx/conf.d
+    depends_on:
+      - backend
+      - wordpress
+
+  frontend:
+    build:
+      context: ./hapale-saas/frontend-nuxt
+      dockerfile: Dockerfile
+    ports:
+      - "3000:3000"
+    environment:
+      - API_BASE_URL=http://backend:8000/api/v1/
+    profiles:
+      - full
+
+volumes:
+  postgres_data:
+  redis_data:
+  wp_mysql_data:
+  wordpress_data:
